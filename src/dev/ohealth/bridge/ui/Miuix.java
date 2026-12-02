@@ -18,12 +18,12 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /**
- * HyperOS / MIUI 风格轻量组件库(纯 Java 程序化实现, 无资源依赖, 无 lambda)。
- * 提供配色、圆角卡片、设置行、自绘开关、按钮等。
+ * Lightweight HyperOS / MIUI-style UI components (pure programmatic Java, no resources, no lambdas).
+ * Provides theme colors, rounded cards, setting rows, custom switch, and buttons.
  */
 public final class Miuix {
 
-    /* ---------------- 主题色 ---------------- */
+    /* ---------------- Theme Colors ---------------- */
 
     public static int accent(Context c) {
         return dark(c) ? 0xFF5B9DFF : 0xFF3484FF;
@@ -66,9 +66,9 @@ public final class Miuix {
         return Math.round(v * c.getResources().getDisplayMetrics().density);
     }
 
-    /* ---------------- 卡片 ---------------- */
+    /* ---------------- Cards ---------------- */
 
-    /** 圆角卡片容器(竖向)。行内容请用 row() 添加。 */
+    /** Vertical rounded card container. Add rows with row(). */
     public static LinearLayout card(Context c) {
         LinearLayout card = new LinearLayout(c);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -80,7 +80,7 @@ public final class Miuix {
         return card;
     }
 
-    /** 小节标题(卡片上方) */
+    /** Section title shown above a card */
     public static TextView sectionTitle(Context c, String text) {
         TextView t = new TextView(c);
         t.setText(text);
@@ -90,7 +90,7 @@ public final class Miuix {
         return t;
     }
 
-    /** 卡片内标准行内边距的横向容器 */
+    /** Horizontal row container with standard card padding */
     public static LinearLayout row(Context c) {
         LinearLayout row = new LinearLayout(c);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -100,7 +100,7 @@ public final class Miuix {
         return row;
     }
 
-    /** 卡片内分隔线 */
+    /** Divider line inside a card */
     public static void addDivider(Context c, LinearLayout card) {
         View line = new View(c);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -111,7 +111,7 @@ public final class Miuix {
         card.addView(line);
     }
 
-    /** 带标题/副标题的开关行 */
+    /** Toggle row with title and optional subtitle */
     public static View switchRow(Context c, String title, String sub,
                                  boolean checked, final SwitchRowListener l) {
         LinearLayout row = row(c);
@@ -156,7 +156,7 @@ public final class Miuix {
         void onChanged(boolean checked);
     }
 
-    /** 卡片内的说明文字行 */
+    /** Explanatory text row inside a card */
     public static TextView noteRow(Context c, String text) {
         TextView t = new TextView(c);
         t.setText(text);
@@ -168,7 +168,7 @@ public final class Miuix {
         return t;
     }
 
-    /* ---------------- 输入框 ---------------- */
+    /* ---------------- Inputs ---------------- */
 
     public static EditText edit(Context c, String text) {
         EditText e = new EditText(c);
@@ -184,9 +184,9 @@ public final class Miuix {
         return e;
     }
 
-    /* ---------------- 按钮 ---------------- */
+    /* ---------------- Buttons ---------------- */
 
-    /** 主按钮(强调色填充) */
+    /** Primary button (accent filled) */
     public static Button primaryButton(Context c, String text) {
         Button b = mkBtn(c, text);
         GradientDrawable bg = new GradientDrawable();
@@ -197,7 +197,7 @@ public final class Miuix {
         return b;
     }
 
-    /** 次按钮(浅色底) */
+    /** Secondary button (light surface) */
     public static Button button(Context c, String text) {
         Button b = mkBtn(c, text);
         GradientDrawable bg = new GradientDrawable();
@@ -220,7 +220,7 @@ public final class Miuix {
         return b;
     }
 
-    /** 双按钮横排 */
+    /** Horizontal pair of equal-width buttons */
     public static LinearLayout buttonPair(Context c, Button first, Button second) {
         LinearLayout pair = new LinearLayout(c);
         pair.setOrientation(LinearLayout.HORIZONTAL);
@@ -237,9 +237,9 @@ public final class Miuix {
         return pair;
     }
 
-    /* ---------------- 自绘开关 ---------------- */
+    /* ---------------- Custom Switch ---------------- */
 
-    /** HyperOS 风格自绘开关(带滑动动画) */
+    /** HyperOS-style custom-drawn animated toggle switch */
     public static class Switch extends View {
 
         public interface Listener {
@@ -330,7 +330,7 @@ public final class Miuix {
             float d = h - margin * 2;
             float travel = w - d - margin * 2;
             float cx = margin + d / 2f + travel * pos;
-            // 开启时轨道内缩, 视觉上包裹滑块
+            // Draw thumb slightly inset inside the track
             canvas.drawCircle(cx, h / 2f, d / 2f, thumbPaint);
         }
 
@@ -347,7 +347,7 @@ public final class Miuix {
             if (event.getAction() == MotionEvent.ACTION_UP) {
                 float x = event.getX();
                 boolean tapRight = x > getWidth() / 2f;
-                // 点哪边就切到哪边(MIUI 交互)
+                // Toggle toward the tapped half (MIUI behavior)
                 if (tapRight != checked) {
                     setChecked(tapRight, true);
                 } else {

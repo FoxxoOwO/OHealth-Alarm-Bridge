@@ -1,13 +1,13 @@
-# 构建产物
+# Build outputs
 build/
 *.apk
 *.idsig
 
-# 签名与日志
+# Signing and logs
 debug.keystore
 *.log
 
-# 内部开发文档
+# Internal dev docs
 HANDOFF.md
 
 # IDE

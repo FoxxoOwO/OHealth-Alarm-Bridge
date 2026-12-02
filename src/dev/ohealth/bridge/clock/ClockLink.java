@@ -5,22 +5,23 @@ import android.content.Context;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 
+import dev.ohealth.bridge.Targets;
 import dev.ohealth.bridge.Xp;
 import dev.ohealth.bridge.util.Diag;
 
 /**
- * ClockLinkManager / AlarmDataController 解析器 (支持 6.7.x - 6.10.x)。
+ * ClockLinkManager / AlarmDataController resolver (supports 6.7.x - 6.10.x and int'l 5.1.x).
  *
- * 旧版 (6.7 - 6.9):
- *  - 6.9.x: AlarmDataController 为 Kotlin lazy 属性, 公开 getMAlarmDataController();
- *  - 6.7.x: init(Context) 网关内直接赋值字段 mAlarmDataController;
- *  - 兜底: mAlarmDataController$delegate (kotlin.Lazy) 调 getValue()。
+ * Legacy (6.7 - 6.9):
+ *  - 6.9.x: AlarmDataController is a Kotlin lazy property exposed via getMAlarmDataController();
+ *  - 6.7.x: assigned directly to field mAlarmDataController inside init(Context);
+ *  - Fallback: invoke getValue() on mAlarmDataController$delegate (kotlin.Lazy).
  *
- * 新版 (6.10+): 类名被 R8 混淅
+ * Modern (6.10+): class names obfuscated by R8
  *  - ClockLinkManager -> com.heytap.wearable.watch.clock.manager.f
- *      字段 a/b/c 均为 kotlin.Lazy: a->AlarmDataController(d), b->Global(g), c->Third(h)
+ *      fields a/b/c are kotlin.Lazy: a->AlarmDataController(d), b->Global(g), c->Third(h)
  *  - AlarmDataController -> com.heytap.wearable.watch.clock.manager.d
- *      方法名保留: alarmClockRing(PlatformClockInfo) / dismissClock(J) / snoozeClock(J)
+ *      methods preserved: alarmClockRing(PlatformClockInfo) / dismissClock(J) / snoozeClock(J)
  */
 public final class ClockLink {
 
@@ -35,12 +36,12 @@ public final class ClockLink {
     private ClockLink() {
     }
 
-    /** 主界面 onResume 时预热: 提前物化单例与控制器 */
+    /** Warm up on MainActivity.onResume to materialize singleton & controller early */
     public static void warmUp() {
         getAlarmController(null);
     }
 
-    /** 判断对象是否具备 alarmClockRing(PlatformClockInfo) 能力 */
+    /** Check whether object provides alarmClockRing(PlatformClockInfo) */
     private static boolean looksLikeAlarmController(Object o) {
         if (o == null) {
             return false;
@@ -55,18 +56,35 @@ public final class ClockLink {
     }
 
     /**
-     * 取 AlarmDataController 实例(按版本多策略)。
-     * @param context 可空; 仅旧版 init(Context) 需要
+     * Obtain the AlarmDataController instance using version-specific strategies.
+     * @param context nullable; only needed by legacy init(Context)
      */
     public static Object getAlarmController(Context context) {
         Object found = null;
 
-        // ---- 旧版 (6.7 - 6.9) ----
+        // ---- Int'l 5.1.x: ClockLinkManager(ia3) static field a -> f() = AlarmDataController(uz) ----
+        if (Targets.gen() == Targets.GEN_INT) {
+            try {
+                Object clm = Xp.getStaticObjectField(Targets.clockLinkManagerClass(), "a");
+                if (clm == null) {
+                    clm = Xp.newInstance(Targets.clockLinkManagerClass());
+                }
+                Object r = Xp.callMethod(clm, "f");
+                if (looksLikeAlarmController(r)) {
+                    Diag.record("clocklink", "strategy int.ok(ia3.f)");
+                    return r;
+                }
+            } catch (Throwable t) {
+                Diag.record("clocklink", "strategy int failed: " + t);
+            }
+        }
+
+        // ---- Legacy (6.7 - 6.9) ----
         try {
             Class<?> clmCls = Xp.findClass(CLM);
             Object clm = resolveManager(clmCls);
 
-            // 策略1: 6.9.x getter (lazy 自动创建)
+            // Strategy 1: 6.9.x getter (created lazily)
             try {
                 Method m = clmCls.getMethod("getMAlarmDataController");
                 Object r = m.invoke(clm);
@@ -77,7 +95,7 @@ public final class ClockLink {
             } catch (Throwable ignored) {
             }
 
-            // 策略2: 直接字段 (6.7.x)
+            // Strategy 2: direct field (6.7.x)
             if (found == null) {
                 found = getFieldValue(clm, "mAlarmDataController");
                 if (found != null) {
@@ -85,12 +103,12 @@ public final class ClockLink {
                 }
             }
 
-            // 策略3: 旧版 init(Context) 赋值后再读
+            // Strategy 3: legacy init(Context), then read field
             if (found == null && context != null && hasMethod(clmCls, "init", Context.class)) {
                 Xp.callMethod(clm, "init", context);
                 found = getFieldValue(clm, "mAlarmDataController");
                 if (found == null) {
-                    // 旧版网关在 OPPO 分支内, 手动 new 并赋值
+                    // Legacy gate was gated by OPPO check; instantiate and assign manually
                     Object created = Xp.newInstance(Xp.findClass(ADC));
                     trySetField(clm, "mContext", context);
                     trySetField(clm, "mAlarmDataController", created);
@@ -101,7 +119,7 @@ public final class ClockLink {
                 }
             }
 
-            // 策略4: lazy delegate
+            // Strategy 4: lazy delegate
             if (found == null) {
                 Object delegate = getFieldValue(clm, "mAlarmDataController$delegate");
                 if (delegate != null) {
@@ -112,14 +130,14 @@ public final class ClockLink {
                 }
             }
         } catch (Throwable ignoredOld) {
-            // 新版下旧类名不存在, 正常
+            // Expected on modern builds where legacy class names do not exist
         }
 
         if (found != null) {
             return found;
         }
 
-        // ---- 新版 (6.10+): manager.f INSTANCE + kotlin.Lazy 字段 ----
+        // ---- Modern (6.10+): manager.f INSTANCE + kotlin.Lazy fields ----
         try {
             Class<?> f = Xp.findClass(NEW_CLM);
             Object inst = Xp.getStaticObjectField(f, "INSTANCE");
@@ -144,7 +162,7 @@ public final class ClockLink {
             Diag.record("clocklink", "strategy5 failed: " + t);
         }
 
-        // ---- 新版兜底: 直接实例化 manager.d ----
+        // ---- Modern fallback: instantiate manager.d directly ----
         try {
             Object ctrl = Xp.newInstance(Xp.findClass(NEW_ADC));
             if (ctrl != null) {
@@ -163,9 +181,9 @@ public final class ClockLink {
     }
 
     /**
-     * 解析 ClockLinkManager 单例。
-     *  - 6.9.x: Kotlin object, 静态字段 INSTANCE, 无 getInstance() 方法
-     *  - 6.7.x: 静态 getInstance()
+     * Resolve the ClockLinkManager singleton.
+     *  - 6.9.x: Kotlin object with static INSTANCE field (no getInstance() method)
+     *  - 6.7.x: static getInstance()
      */
     private static Object resolveManager(Class<?> clmCls) {
         Object m = Xp.getStaticObjectField(clmCls, "INSTANCE");

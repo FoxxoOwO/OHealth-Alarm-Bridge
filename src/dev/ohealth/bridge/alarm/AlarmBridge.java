@@ -18,14 +18,14 @@ import dev.ohealth.bridge.clock.ClockLink;
 import dev.ohealth.bridge.util.Diag;
 
 /**
- * 闹钟同步桥(镜像修改版 HonorAlarmBridge, 通用化):
+ * Alarm synchronization bridge:
  *
- * 手机→手表: 系统闹钟 App 响铃时发一条 category=alarm 的通知(带 关闭/贪睡 按钮),
- *            从中提取 标题/时间/PendingIntent 组装 PlatformClockInfo,
- *            经 AlarmDataController.alarmClockRing() 走 App 自带链路让手表同步响铃。
- * 手表→手机: 关闭/贪睡 → 直接 send() 通知自带的按钮 PendingIntent(令牌即凭证, 无需权限),
- *            兜底 DISMISS_ALARM / SNOOZE_ALARM intent。
- * 手机侧关闭(非手表触发) → onNotificationRemoved → 通知手表停止响铃。
+ * Phone -> Watch: When the clock app rings, it posts a category=alarm notification;
+ *                 this extracts title/time/PendingIntent into PlatformClockInfo and calls
+ *                 AlarmDataController.alarmClockRing() so the watch rings in sync.
+ * Watch -> Phone: Dismiss/snooze invokes the notification's button PendingIntent directly,
+ *                 or delegates via ClockSide broadcast / DISMISS_ALARM / SNOOZE_ALARM fallback.
+ * Phone dismiss/snooze (not watch-initiated) -> onNotificationRemoved / update -> stops watch alert.
  */
 public final class AlarmBridge {
 
@@ -33,23 +33,23 @@ public final class AlarmBridge {
     private static final String ACTION_DISMISS = "android.intent.action.DISMISS_ALARM";
     private static final String ACTION_SNOOZE = "android.intent.action.SNOOZE_ALARM";
 
-    /** 0=手机侧触发, 1=手表关闭, 2=手表贪睡 (防回环) */
+    /** 0=phone-initiated, 1=watch dismiss, 2=watch snooze (loop prevention) */
     private static int sWatchAction = 0;
     private static Context sContext;
     private static String sNotificationKey;
-    /** 已成功转发过的响铃通知 key: 允许"提前提醒→真正响铃"共用同一 key 时仍能转发 */
+    /** Key of the forwarded firing alarm notification (allows pre-alarm -> firing reuse of same key) */
     private static String sForwardedKey;
     private static String sClockPkg;
     private static long sAlarmId;
     private static PendingIntent sDismissIntent;
     private static PendingIntent sSnoozeIntent;
-    /** 本轮响铃是否已向手表发过 DISMISS/SNOOZE 命令 (通知更新+移除双路径去重) */
+    /** Whether DISMISS/SNOOZE command was already sent to watch for this ring (dedups update+remove) */
     private static boolean sWatchCommandSent = false;
 
     private AlarmBridge() {
     }
 
-    /* ================= 手机→手表: 响铃转发 ================= */
+    /* ================= Phone -> Watch: forward ringing alarm ================= */
 
     public static void onNotificationPosted(Context context, Object sbnObj) {
         synchronized (AlarmBridge.class) {
@@ -60,12 +60,14 @@ public final class AlarmBridge {
                 String key = sbn.getKey();
                 recordFingerprint(sbn, n, verdict);
                 recordCandidateForDiag(sbn, n);
-                Diag.record("phone_alarm_event", "POSTED verdict=" + verdict
-                        + " key=" + key + " @" + System.currentTimeMillis());
 
-                // 同一条已转发的响铃通知"不再是 FIRING" = 手机侧关闭/贪睡。
-                // 小米等 ROM 常把响铃通知更新成"已关闭/已延迟"而不是移除, 所以不能只靠 onNotificationRemoved。
+                // Same forwarded notification is no longer FIRING => dismissed or snoozed on phone.
+                // Some ROMs update the notification to a dismissed/snoozed state instead of removing it.
                 boolean sameAsFiring = TextUtils.equals(key, sForwardedKey);
+                if (sameAsFiring || !verdict.startsWith("IGNORE")) {
+                    Diag.record("phone_alarm_event", "POSTED verdict=" + verdict
+                            + " key=" + key + " @" + System.currentTimeMillis());
+                }
                 if (sameAsFiring && !sWatchCommandSent) {
                     String endKind = phoneEndKind(sbn, n, verdict);
                     if (endKind != null) {
@@ -74,17 +76,21 @@ public final class AlarmBridge {
                     }
                 }
                 if (!verdict.startsWith("FIRING")) {
-                    return; // PRE_ALARM / IGNORE: 只记录, 绝不触发响铃转发
+                    return; // PRE_ALARM / IGNORE: log only, never forward as ringing
+                }
+                Notification.Action[] actions = n.actions;
+                if (actions == null) {
+                    actions = new Notification.Action[0]; // Samsung ringing notifications have no action buttons
                 }
                 Diag.record("last_alarm_candidate",
                         sbn.getPackageName() + " cat=" + n.category
-                                + " actions=" + n.actions.length + " verdict=" + verdict
+                                + " actions=" + actions.length + " verdict=" + verdict
                                 + " @" + System.currentTimeMillis());
-                Notification.Action[] actions = n.actions;
                 PendingIntent dismissPi = null;
                 PendingIntent snoozePi = null;
                 for (Notification.Action action : actions) {
                     String title = String.valueOf(action.title).toLowerCase(Locale.ROOT);
+                    // Multi-language notification action button matchers (Chinese + English)
                     if (title.contains("贪睡") || title.contains("稍后")
                             || title.contains("推迟") || title.contains("延迟") || title.contains("snooze")) {
                         snoozePi = action.actionIntent;
@@ -93,7 +99,7 @@ public final class AlarmBridge {
                         dismissPi = action.actionIntent;
                     }
                 }
-                if (dismissPi == null) {
+                if (dismissPi == null && actions.length > 0) {
                     PendingIntent first = actions[0].actionIntent;
                     dismissPi = first != null && first.equals(snoozePi)
                             ? (actions.length > 1 ? actions[1].actionIntent : null) : first;
@@ -103,7 +109,8 @@ public final class AlarmBridge {
                     snoozePi = actions[1].actionIntent;
                 }
                 if (dismissPi == null) {
-                    return;
+                    // Actionless notifications (e.g. Samsung Clock): still forward; dismiss via ClockSide/fallback
+                    Diag.record("forward_step", "no dismiss PendingIntent");
                 }
                 Context app = context.getApplicationContext();
                 if (app != null) {
@@ -115,7 +122,7 @@ public final class AlarmBridge {
                 if (sameAsFiring) {
                     sDismissIntent = dismissPi;
                     sSnoozeIntent = snoozePi;
-                    return; // 该响铃通知已转发过 (仅按钮更新)
+                    return; // Already forwarded for this ring (action update only)
                 }
                 sNotificationKey = key;
                 sClockPkg = sbn.getPackageName();
@@ -153,7 +160,7 @@ public final class AlarmBridge {
         }
     }
 
-    /* ================= 手机侧闹钟结束 → 通知手表停 ================= */
+    /* ================= Phone alarm ended -> notify watch to stop ================= */
 
     public static void onNotificationRemoved(Object sbnObj) {
         synchronized (AlarmBridge.class) {
@@ -164,10 +171,10 @@ public final class AlarmBridge {
                         && TextUtils.equals(sbn.getPackageName(), sClockPkg)
                         && (TextUtils.equals(key, sForwardedKey)
                             || TextUtils.equals(key, sNotificationKey));
-                Diag.record("phone_alarm_event", "REMOVED key=" + key
-                        + " isFiring=" + isFiring + " watchAction=" + sWatchAction
-                        + " @" + System.currentTimeMillis());
                 if (isFiring) {
+                    Diag.record("phone_alarm_event", "REMOVED key=" + key
+                            + " isFiring=" + isFiring + " watchAction=" + sWatchAction
+                            + " @" + System.currentTimeMillis());
                     if (sWatchAction == 0 && !sWatchCommandSent) {
                         handlePhoneEnd("DISMISS", "REMOVED");
                     }
@@ -181,23 +188,23 @@ public final class AlarmBridge {
         }
     }
 
-    /** 手机侧响铃结束的类型: SNOOZE / DISMISS / null(仍在响铃) */
+    /** Phone alarm end kind: SNOOZE / DISMISS / null (still firing) */
     private static String phoneEndKind(StatusBarNotification sbn, Notification n, String verdict) {
         long now = System.currentTimeMillis();
-        boolean future = n.when > now + FUTURE_TOLERANCE_MS;
-        String text = notificationText(n);
-        boolean snoozeWord = text != null && (text.contains("贪睡") || text.contains("稍后")
-                || text.toLowerCase(Locale.ROOT).contains("snooz"));
-        if (future || snoozeWord) {
+        if (n.when > now + FUTURE_TOLERANCE_MS) {
             return "SNOOZE";
         }
-        if (!verdict.startsWith("FIRING")) {
-            return "DISMISS";
+        if (verdict.startsWith("FIRING")) {
+            return null;
         }
-        return null;
+        String text = notificationText(n);
+        // Multi-language snooze text matchers (Chinese + English)
+        boolean snoozeWord = text != null && (text.contains("贪睡") || text.contains("稍后")
+                || text.toLowerCase(Locale.ROOT).contains("snooz"));
+        return snoozeWord ? "SNOOZE" : "DISMISS";
     }
 
-    /** 手机关闭/贪睡 → 手表命令 */
+    /** Phone dismiss/snooze -> command to watch */
     private static void handlePhoneEnd(String kind, String via) {
         if (sWatchAction != 0) {
             Diag.record("phone_dismiss_detected", "ignored watch-origin=" + sWatchAction
@@ -210,16 +217,16 @@ public final class AlarmBridge {
         Diag.record("forward_dismiss_to_watch", kind + " id=" + sAlarmId
                 + " @" + System.currentTimeMillis());
         sendWatchCommand(kind);
-        // 会话复位: 贪睡后再次响铃常复用同一 notification key, 不能因去重而漏转发
+        // Reset session: a snoozed alarm often reuses the same notification key when it rings again
         clearAlarm();
     }
 
     /**
-     * 6.9.37 实测方法(orig_alarmctrl.smali):
-     *   dismissClock(J)V → ClockAbility.getCloseCmId() → sendAlarmCommand(7/22)
-     *   snoozeClock(J)V  → ClockAbility.getDelayCmId() → sendAlarmCommand(8/23)
-     *   sendAlarmCommand(I)V → MessageEvent(10, cmdId, AlarmCommand) → DMMessageApi
-     * 旧代码用 Xp.callMethod 会吞掉异常, 所以这里精确反射并落诊断。
+     * Observed AlarmDataController methods (6.9.37):
+     *   dismissClock(J)V -> ClockAbility.getCloseCmId() -> sendAlarmCommand(7/22)
+     *   snoozeClock(J)V  -> ClockAbility.getDelayCmId() -> sendAlarmCommand(8/23)
+     *   sendAlarmCommand(I)V -> MessageEvent(10, cmdId, AlarmCommand) -> DMMessageApi
+     * Invoke via exact reflection so exceptions are surfaced in diagnostics.
      */
     private static void sendWatchCommand(String kind) {
         String method = "SNOOZE".equals(kind) ? "snoozeClock" : "dismissClock";
@@ -247,7 +254,7 @@ public final class AlarmBridge {
         }
     }
 
-    /** dismissClock 内部依赖设备能力对象, 拿不到时会抛异常; 此处直接以命令号兜底 */
+    /** dismissClock relies on device capability lookup and may throw; fall back directly to command IDs */
     private static void sendAlarmCommandFallback(String kind) {
         int cmd = -1;
         try {
@@ -262,10 +269,10 @@ public final class AlarmBridge {
                 cmd = (Integer) v;
             }
         } catch (Throwable ignored) {
-            // 6.10+ 无 ClockAbilityTool, 使用默认命令号 (旧类型 7/8, 新类型 22/23)
+            // 6.10+ has no ClockAbilityTool; use default command IDs (legacy 7/8, modern 22/23)
         }
         if (cmd < 0) {
-            cmd = "SNOOZE".equals(kind) ? 23 : 22; // ClockAbility 新类型默认值
+            cmd = "SNOOZE".equals(kind) ? 23 : 22; // Default ClockAbility command IDs
         }
         try {
             Object controller = ClockLink.getAlarmController(sContext);
@@ -273,8 +280,13 @@ public final class AlarmBridge {
             try {
                 sm = Xp.findMethodExact(controller.getClass(), "sendAlarmCommand", int.class);
             } catch (Throwable t610) {
-                // 6.10+ 混淆名 manager.d.b(I)
-                sm = Xp.findMethodExact(controller.getClass(), "b", int.class);
+                try {
+                    // 6.10+ obfuscated name manager.d.b(I)
+                    sm = Xp.findMethodExact(controller.getClass(), "b", int.class);
+                } catch (Throwable tInt) {
+                    // Int'l 5.1.x obfuscated name uz.k(I)
+                    sm = Xp.findMethodExact(controller.getClass(), "k", int.class);
+                }
             }
             sm.invoke(controller, Integer.valueOf(cmd));
             sWatchCommandSent = true;
@@ -290,7 +302,7 @@ public final class AlarmBridge {
         return dev.ohealth.bridge.Targets.isCurrentConnected();
     }
 
-    /* ================= 手表→手机: 关闭 / 贪睡 ================= */
+    /* ================= Watch -> Phone: Dismiss / Snooze ================= */
 
     public static boolean dismissCurrent() {
         return applyWatchAction(false);
@@ -308,8 +320,35 @@ public final class AlarmBridge {
         }
         int previousAction = sWatchAction;
         sWatchAction = snooze ? 2 : 1;
-        boolean applied = sendPendingIntent(snooze ? sSnoozeIntent : sDismissIntent, what)
-                || startAlarmAction(snooze ? ACTION_SNOOZE : ACTION_DISMISS, what);
+        boolean applied = sendPendingIntent(snooze ? sSnoozeIntent : sDismissIntent, what);
+        if (!applied && ClockSide.SAMSUNG_CLOCK.equals(sClockPkg) && sContext != null) {
+            // Samsung ringing notifications have no buttons: hand off to receiver inside Clock process
+            // so it emits signed broadcasts without hitting Android 10+ BAL background startActivity blocks
+            try {
+                Intent i = new Intent(ClockSide.ACTION_CONTROL);
+                i.setPackage(ClockSide.SAMSUNG_CLOCK);
+                i.putExtra(ClockSide.EXTRA_SNOOZE, snooze);
+                if (Build.VERSION.SDK_INT >= 34) {
+                    Bundle opts = android.app.BroadcastOptions.makeBasic()
+                            .setShareIdentityEnabled(true)
+                            .toBundle();
+                    sContext.sendBroadcast(i, null, opts);
+                } else {
+                    PendingIntent token = PendingIntent.getBroadcast(
+                            sContext, 0,
+                            new Intent("dev.ohealth.bridge.TOKEN").setPackage(sContext.getPackageName()),
+                            PendingIntent.FLAG_IMMUTABLE);
+                    i.putExtra(ClockSide.EXTRA_TOKEN, token);
+                    sContext.sendBroadcast(i);
+                }
+                applied = true;
+            } catch (Throwable t) {
+                Diag.record("watch_alarm_broadcast_fail", String.valueOf(t));
+            }
+        }
+        if (!applied) {
+            applied = startAlarmAction(snooze ? ACTION_SNOOZE : ACTION_DISMISS, what);
+        }
         if (!applied) {
             sWatchAction = previousAction;
         }
@@ -317,18 +356,16 @@ public final class AlarmBridge {
         return applied;
     }
 
-    /* ================= 内部 ================= */
+    /* ================= Internals ================= */
 
-    /** "即将响铃"提醒的判定余量: when 比当前时间晚 2 分钟以上即视为预告 */
+    /** Tolerance margin for "upcoming alarm" notifications: when > now + 2min is treated as upcoming */
     private static final long FUTURE_TOLERANCE_MS = 120000L;
 
     /**
-     * 事件分类: 只有 FIRING 才允许调用 AlarmDataController.alarmClockRing()。
+     * Event classification: only FIRING notifications may invoke AlarmDataController.alarmClockRing().
      *
-     * 小米 com.android.deskclock 会提前发一条"闹钟即将响铃"提醒:
-     *   actions=1, ongoing=false, cat=null, when=未来闹钟时间
-     * 真正响铃: actions=2, ongoing=true, cat=null, when≈当前时间。
-     * 因此除包名/category/按钮外, 必须校验 when 与 isOngoing。
+     * Xiaomi DeskClock posts an early "upcoming alarm" reminder with actions=1, ongoing=false,
+     * when=future; actual ringing uses actions=2, ongoing=true, when~=now. Check when & ongoing.
      */
     private static String classify(StatusBarNotification sbn, Notification n) {
         if (sbn == null || n == null) {
@@ -338,7 +375,28 @@ public final class AlarmBridge {
         if (!matchReason(sbn, n)) {
             return "IGNORE(no_match)";
         }
+        if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) {
+            return "IGNORE(group_summary)";
+        }
+        if (Build.VERSION.SDK_INT >= 26) {
+            String ch = n.getChannelId();
+            if (ch != null) {
+                String chLower = ch.toLowerCase(Locale.ROOT);
+                if (chLower.contains("snooz") || chLower.contains("upcoming") || chLower.contains("missed")) {
+                    return "PRE_ALARM(channel=" + ch + ")";
+                }
+            }
+        }
         if (actions == 0) {
+            // Samsung One UI: ringing notifications have no action buttons, but category=alarm + ongoing + when~=now
+            long t = System.currentTimeMillis();
+            if (Config.get().clockPackages.contains(sbn.getPackageName())
+                    && Notification.CATEGORY_ALARM.equals(n.category)
+                    && sbn.isOngoing()
+                    && n.when <= t + FUTURE_TOLERANCE_MS
+                    && !looksLikeUpcoming(notificationText(n))) {
+                return "FIRING(no_action_ongoing)";
+            }
             return "IGNORE(no_actions)";
         }
         if (!Config.get().strictRinging) {
@@ -368,12 +426,13 @@ public final class AlarmBridge {
             return false;
         }
         String s = t.toLowerCase(Locale.ROOT);
+        // Multi-language upcoming alarm matchers (Chinese + English)
         return s.contains("即将") || s.contains("将在") || s.contains("还有")
                 || s.contains("upcoming") || s.contains("about to")
                 || s.contains("in ") && s.contains("min");
     }
 
-    /** 通知文本内容(title/text/subText/bigText), 压缩成单行供诊断截图查看 */
+    /** Extract notification text (title/text/subText/bigText) collapsed to one line for diagnostics */
     private static String notificationText(Notification n) {
         StringBuilder sb = new StringBuilder();
         try {
@@ -400,7 +459,7 @@ public final class AlarmBridge {
         }
     }
 
-    /** 完整字段指纹 + 最终判定, 每条疑似通知都落盘(短行纯文本) */
+    /** Record full notification field fingerprint + verdict for diagnostics */
     private static void recordFingerprint(StatusBarNotification sbn, Notification n, String verdict) {
         try {
             String pkg = sbn.getPackageName();
@@ -437,12 +496,12 @@ public final class AlarmBridge {
         boolean categoryHit = Notification.CATEGORY_ALARM.equals(n.category);
         boolean pkgHit = Config.get().clockPackages.contains(pkg);
         boolean any = Config.get().anyPackage;
-        // category 命中: any=true 任意包名; any=false 仅白名单包
-        // 白名单包名 + 有按钮: 无条件命中(小米闹钟通知可能没有 category)
+        // Category match: any=true matches any package; any=false restricts to whitelist packages
+        // Whitelisted clock package matches even without category=alarm (e.g. Xiaomi Clock)
         return (categoryHit && (any || pkgHit)) || pkgHit;
     }
 
-    /** 诊断: 记录疑似闹钟通知(白名单包 或 category=alarm 或 有按钮的 ongoing 通知) */
+    /** Diagnostics: record candidate alarm notification (whitelisted package, category=alarm, or ongoing w/ actions) */
     private static void recordCandidateForDiag(StatusBarNotification sbn, Notification n) {
         try {
             String pkg = sbn.getPackageName();
@@ -475,7 +534,7 @@ public final class AlarmBridge {
         return id;
     }
 
-    /** 同一轮的通知重发使用同一 ID，贪睡后变化的响铃时间生成新 ID。 */
+    /** Reuse the same ID for repeated notifications of one ring; generate a new ID after snooze changes alarmTime. */
     static int occurrenceId(String key, long alarmTime) {
         long combined = 31L * alarmTime + key.hashCode();
         int id = Long.hashCode(combined) & Integer.MAX_VALUE;
@@ -504,7 +563,7 @@ public final class AlarmBridge {
         return "Alarm";
     }
 
-    /** 组装 com.coloros.platformalarmclock.PlatformClockInfo(App 自带类, 反射构建) */
+    /** Build com.coloros.platformalarmclock.PlatformClockInfo via reflection */
     private static Object buildClockInfo(Notification n, long alarmTime, int duration) throws Exception {
         Class<?> cls = Xp.findClass(
                 "com.coloros.platformalarmclock.PlatformClockInfo");
@@ -512,12 +571,17 @@ public final class AlarmBridge {
         Xp.callMethod(info, "setScheduleId", sAlarmId);
         Xp.callMethod(info, "setAlarmTime", alarmTime);
         Xp.callMethod(info, "setTagName", resolveAlarmTitle(n));
-        Xp.callMethod(info, "setDelayReminder", sSnoozeIntent != null);
+        Xp.callMethod(info, "setDelayReminder", sSnoozeIntent != null || ClockSide.SAMSUNG_CLOCK.equals(sClockPkg));
         Xp.callMethod(info, "setLanguage", Locale.getDefault().getLanguage());
-        Xp.callMethod(info, "setmIsGarbAlarm", false);
-        // 健康 App 将该值序列化为 AlarmMessage.ringDuration。
-        Xp.callMethod(info, "setmSnoozeTime", duration);
-        Xp.callMethod(info, "setmRingNum", 1);
+        if (dev.ohealth.bridge.Targets.gen() != dev.ohealth.bridge.Targets.GEN_INT) {
+            try {
+                Xp.callMethod(info, "setmIsGarbAlarm", false);
+                // OHealth serializes this field as AlarmMessage.ringDuration.
+                Xp.callMethod(info, "setmSnoozeTime", duration);
+                Xp.callMethod(info, "setmRingNum", 1);
+            } catch (Throwable ignored) {
+            }
+        }
         return info;
     }
 

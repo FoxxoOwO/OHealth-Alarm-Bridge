@@ -1,88 +1,76 @@
-# OHealthBridge
+# OHealth Alarm Bridge
 
-**让 OPPO / 一加 / realme 手表在非 OPPO 手机上，也能与手机同步勿扰状态和闹钟。**
+**LSPosed module enabling two-way alarm synchronization between Samsung (and other non-OPPO Android) phones and OnePlus Watch (Wear OS) via international OHealth.**
 
-OPPO 健康把手表联动能力绑在 ColorOS 私有接口上。换到小米 HyperOS、荣耀 MagicOS、三星 One UI 或原生 Android 后，手表收不到手机的勿扰变化，手机闹钟也不会在手表上响。本模块通过 LSPosed 在运行时补齐这些能力——不修改 OPPO 健康，不重打包，不侵入系统。
+OHealth gates watch alarm synchronization behind private ColorOS APIs. On non-OPPO ROMs such as Samsung One UI, Xiaomi HyperOS, Honor MagicOS, or AOSP/Pixel, phone alarms do not ring on the watch and watch actions are ignored. OHealth Alarm Bridge restores this integration at runtime via LSPosed without modifying or repackaging OHealth or your Clock app.
 
 | | |
 |---|---|
-| 运行方式 | [LSPosed](https://github.com/LSPosed/LSPosed) 或兼容的现代 libxposed 框架，作用域已内置 |
-| 目标应用 | OPPO 健康 `com.heytap.health` 6.7.x – 6.9.x、6.10.15、6.11.10 |
-| 系统要求 | Android 8.0+，已 Root |
-| 下载 | [最新版本](https://github.com/18wake/OHealthBridge/releases/latest) |
+| Framework | [LSPosed](https://github.com/LSPosed/LSPosed) (libxposed API 101/102, built-in static scope) |
+| Target App | International OHealth `com.heytap.health.international` 5.1.x (also supports CN `com.heytap.health` 6.7.x–6.11.x) |
+| Tested Setup | Samsung phone (One UI / Android 17) + OnePlus Watch (Wear OS) + Samsung Clock `com.sec.android.app.clockpackage` |
+| Requirements | Android 8.0+, Root + LSPosed |
+| Download | [Latest Release](https://github.com/FoxxoOwO/OHealth-Alarm-Bridge/releases/latest) |
 
-## 功能
+## Features
 
-- **勿扰同步（双向）**
-  - 手机开启勿扰 → 手表数秒内跟随
-  - 手表开启勿扰 → 手机跟随（需授权勿扰访问或开启 Root 兜底）
-- **闹钟同步**
-  - 手机闹钟响铃 → 手表同步响铃
-  - 手表上关闭 / 贪睡 → 手机闹钟同步停止 / 贪睡
-  - 默认按 `notification.category == alarm` 识别，兼容所有闹钟应用；也可切换为包名白名单
-- **品牌自适应**：OPPO 系手机自动闲置（原生即可用），其他品牌自动启用
+- **Phone → Watch Alarm Ringing**: Forwards firing phone alarms to your OnePlus Watch via OHealth's native alarm protocol (`PlatformClockInfo` / `AlarmDataController`).
+- **Watch → Phone Dismiss & Snooze**: Tapping **Dismiss** or **Snooze** on the watch stops or snoozes the alarm on the phone — including Samsung Clock on both the unlocked popup and the lockscreen.
+- **Phone → Watch Stop Sync**: Dismissing or snoozing an alarm on the phone immediately cancels the alert on the watch.
+- **False Re-ring Filtering**: Ignores snoozed, upcoming, and missed alarm status notifications as well as group summaries so snoozing never triggers a phantom second ring.
+- **Universal Clock Detection**: Matches `notification.category == alarm` by default and includes configurable package whitelisting in the UI (`com.sec.android.app.clockpackage`, `com.google.android.deskclock`, `com.android.deskclock`, `com.hihonor.deskclock`).
+- **Brand Gate**: Automatically stays idle on OPPO / OnePlus / realme devices where native ColorOS sync is already present.
 
-## 安装
+## Requirements
 
-1. 安装 APK，在 LSPosed 中启用模块并勾选「OPPO 健康」
-2. 重启手机，或强停后重新打开 OPPO 健康
-3. 打开 OHealthBridge → **勿扰权限 → 授权勿扰访问**（需 Root，仅需一次）
-4. 系统设置 → 特殊应用权限 → **通知使用权** → 授予 **OPPO 健康**
-5. 断开重连一次手表蓝牙，使联动能力重新上报
-6. 建议将 OPPO 健康设为自启动、电池无限制，避免后台被杀
+1. A rooted Android 8.0+ phone with **LSPosed** installed.
+2. International **OHealth** (`com.heytap.health.international` 5.1.x) paired with your OnePlus Watch (Wear OS).
+3. **Notification Access** granted to OHealth in Android Settings.
 
-> OPPO 健康内不会出现“勿扰同步 / 闹钟联动”开关，功能为静默生效，直接测试行为即可。
+## Installation
 
-## 测试
+1. Download `OHealth-Alarm-Bridge-v2.43.apk` from [Releases](https://github.com/FoxxoOwO/OHealth-Alarm-Bridge/releases) and install it.
+2. Open **LSPosed Manager** and enable **OHealth Alarm Bridge**.
+3. Ensure the module scope includes:
+   - `com.heytap.health.international`
+   - `com.sec.android.app.clockpackage` *(required on Samsung devices so watch Dismiss/Snooze can control Samsung Clock reliably without Android background activity restrictions)*
+4. Force-stop **OHealth** and **Clock** (or restart them) — no full device reboot is required.
+5. Grant **Notification Access** to **OHealth** (`Settings → Apps → Special access → Notification access`).
+6. Open the **OHealth Alarm Bridge** app, verify settings, tap **Save & Apply**, and reconnect the watch Bluetooth connection once if needed.
 
-- **勿扰**：手机下拉开勿扰 → 看手表是否跟随；手表上开勿扰 → 看手机是否跟随
-- **闹钟**：手机定一个 1 分钟后的闹钟 → 响铃时看手表是否同步；在手表上点关闭或贪睡验证回控
+## Troubleshooting
 
-## 排查
+Open **OHealth Alarm Bridge → Status → Runtime Status** or **Module Logs** to inspect hook injection and recent alarm events.
 
-打开 OHealthBridge → **状态 → 运行状态**，可查看模块加载、各功能挂载与最近事件。
-
-- 无任何记录 → 检查 LSPosed 作用域是否包含 OPPO 健康，重启 OPPO 健康后再试
-- 勿扰授权失败 → 保持 **Root 兜底** 开关开启即可
-- 手表不响铃 → 检查 OPPO 健康通知使用权、手表连接状态
-
-日志：
-
-```
-adb logcat -s OHealthBridge
-```
-
-## 构建
-
-免 Gradle，Windows + JDK 17 + Android SDK（platform-34 / build-tools 34）：
+- **No runtime status recorded**: Verify LSPosed scope includes `com.heytap.health.international` (and `com.sec.android.app.clockpackage` on Samsung) and force-stop/reopen OHealth.
+- **Alarms don't ring on watch**: Confirm OHealth has **Notification Access** and check battery optimization settings so OHealth is not killed in the background.
+- **Live logcat**:
 
 ```bash
-cd OHealthBridge && bash build.sh
+adb logcat -s OHealthBridge OHealthBridge.Alarm OHealthBridge.ClockLink
 ```
 
-产物为自签名 APK，仅供自用；正式分发请自行更换签名证书。
+## Building from Source
 
-## 高德导航流体云（试验）
+No Gradle is required — the project builds directly with JDK 17 and Android SDK (`platforms/android-34` + `build-tools/34.0.0`):
 
-已在小米 17 Pro Max、OPPO 健康 6.11.10 和 OPPO Watch X3 上通过高德骑行模拟导航验证。表盘顶部显示高德 App 图标，展开后显示白色转向箭头、下一步转向提示和到终点的剩余距离、时间。
+**Windows (PowerShell):**
 
-1. 在 OHealthBridge 打开「高德导航同步（试验）」并保存，确认 OPPO 健康已获通知使用权。
-2. 如需显示到终点的剩余距离和时间，在 LSPosed 的模块作用域勾选「高德地图」。这两项数据取自高德导航，未勾选时仍可转发超级岛的转向提示。
-3. 彻底关闭并重新打开 OPPO 健康和高德地图。连接手表，在高德开始导航，待手机出现超级岛后，点开手表的流体云查看卡片。
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
 
-Watch X3 的兼容卡片将到终点的剩余距离和时间放在第二行，原有补充路名可能省略。
+Optional environment variables: `ANDROID_SDK` (defaults to `D:\Android\SDK`) and `JDK17_BIN`.
 
-## 已知限制
+**Linux / macOS / Git-Bash:**
 
-- “手表 → 手机”方向的勿扰写入依赖勿扰访问授权（Root 授予）或 Root 兜底；“手机 → 手表”方向无需任何权限
-- 个别 ROM 可能拒绝 `cmd notification allow_dnd`，此时使用 Root 兜底
-- 锁屏步数小部件不在实现范围内
+```bash
+./build.sh
+```
 
-## 免责声明
+> Release builds are signed with a local debug keystore (`debug.keystore`, gitignored). Re-sign with your own release key if distributing publicly.
 
-本模块仅供个人学习与研究，通过运行时 Hook 增强自有设备的互联互通能力，不修改、不分发 OPPO 健康应用本身。使用产生的一切后果由使用者自行承担。
+## Credits & License
 
-## 许可
-
-[MIT](LICENSE)
-
+- Based on [18wake/OHealthBridge](https://github.com/18wake/OHealthBridge).
+- Licensed under the [MIT License](LICENSE).

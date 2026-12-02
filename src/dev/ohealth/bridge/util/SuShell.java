@@ -6,8 +6,8 @@ import java.io.InputStreamReader;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 极简 su 执行器(零依赖)。仅在用户明确开启的 root 功能中使用:
- * 授权勿扰访问 / set_dnd 兜底。
+ * Minimal su executor (zero dependencies). Used only for root-assisted actions
+ * explicitly triggered from the module UI (writing config, diagnostics, force-stop).
  */
 public final class SuShell {
 
@@ -29,21 +29,21 @@ public final class SuShell {
     }
 
     /**
-     * su 执行命令(默认 15 秒超时)。
-     * @return success = 进程正常退出(exit 0); output = stdout+stderr 合并(截断)
+     * Execute command via su (15s default timeout).
+     * @return success = process exited cleanly (exit 0); output = combined stdout+stderr (truncated)
      */
     public static Result exec(String cmd) {
         return exec(cmd, 15L);
     }
 
     /**
-     * su 执行命令, 可指定超时秒数。
-     * 支持多行脚本: 逐行写入 stdin, 由 shell 顺序执行。
+     * Execute command via su with a custom timeout in seconds.
+     * Supports multi-line scripts written to stdin sequentially.
      */
     public static Result exec(String cmd, long timeoutSec) {
         Process p = null;
         try {
-            p = Runtime.getRuntime().exec("su");
+            p = new ProcessBuilder("su").redirectErrorStream(true).start();
             DataOutputStream os = new DataOutputStream(p.getOutputStream());
             os.writeBytes(cmd + "\n");
             os.writeBytes("exit\n");

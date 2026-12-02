@@ -5,9 +5,9 @@ import java.io.File;
 import java.io.FileReader;
 
 /**
- * 模块配置(API 101/102: 模块无自有 Context)。
- * UI 通过 root 把配置写到目标 App 私有 prefs 文件 ohealth_bridge_cfg.xml,
- * hook 侧(同 uid)用 java.io 直读; 读不到时全部走默认值(全开)。
+ * Module configuration (API 101/102: module has no own remote Context).
+ * The UI writes settings via root to the target app's private prefs file ohealth_bridge_cfg.xml,
+ * and the hook side (same UID) reads it directly via java.io; defaults (all enabled) apply if unreadable.
  */
 public class Config {
 
@@ -18,44 +18,27 @@ public class Config {
     public static final String DEFAULT_CLOCK_PKGS =
             "com.android.deskclock,com.hihonor.deskclock,com.google.android.deskclock,com.sec.android.app.clockpackage";
 
-    public static final String AMAP_FLUID_KEY = "amap_compat_card_sync";
-
     public final boolean enabled;
-    public final boolean dndSync;
     public final boolean alarmSync;
-    public final boolean amapFluidSync;
-    /** true: 只按 notification.category==alarm 识别, 不校验包名(最通用) */
+    /** true: identify alarms solely by notification.category == alarm without package filtering */
     public final boolean anyPackage;
-    /** 勿扰写权限未授予时, 用 root 执行 cmd notification set_dnd 兜底 */
-    public final boolean rootFallback;
-    /** true: 严格区分"即将响铃提醒"与"真正响铃"(默认开); 特殊 ROM 可置 false 退回宽松匹配 */
+    /** true: strictly distinguish upcoming reminders from actually firing alarms (default true); set false for loose matching */
     public final boolean strictRinging;
-    /** true: 在 :transport 等非主进程也安装 DND 类 Hook (默认 false, 仅主进程) */
-    public final boolean dndAllProcesses;
-    /** 响铃通知来源包名白名单(anyPackage=false 时生效), 逗号分隔 */
+    /** Comma-separated package whitelist for alarm notifications (used when anyPackage=false) */
     public final java.util.List<String> clockPackages;
-    /** auto: 非OPPO系自动启用; force: 任何设备强制启用 */
+    /** auto: enable automatically on non-OPPO devices; force: always enable */
     public final String brandMode;
 
     private static volatile Config instance;
 
-    private Config(boolean enabled, boolean dnd, boolean alarm, boolean anyPkg, boolean root,
-                   boolean strict, boolean dndAllProc, String mode, java.util.List<String> pkgs,
-                   boolean amapFluidSync) {
+    private Config(boolean enabled, boolean alarm, boolean anyPkg,
+                   boolean strict, String mode, java.util.List<String> pkgs) {
         this.enabled = enabled;
-        this.dndSync = dnd;
         this.alarmSync = alarm;
-        this.amapFluidSync = amapFluidSync;
         this.anyPackage = anyPkg;
-        this.rootFallback = root;
         this.strictRinging = strict;
-        this.dndAllProcesses = dndAllProc;
         this.brandMode = mode;
         this.clockPackages = pkgs;
-    }
-
-    public static boolean defaultAmapFluidSync() {
-        return "xiaomi".equalsIgnoreCase(android.os.Build.MANUFACTURER);
     }
 
     private static java.util.List<String> parsePkgs(String csv) {
@@ -85,11 +68,10 @@ public class Config {
     }
 
     private static Config load() {
-        boolean enabled = true, dnd = true, alarm = true, anyPkg = true, root = true,
-                strict = true, dndAllProc = false, amapFluidSync = defaultAmapFluidSync();
+        boolean enabled = true, alarm = true, anyPkg = true, strict = true;
         String mode = "auto", pkgs = DEFAULT_CLOCK_PKGS;
 
-        // 目标 App 私有 prefs 文件(UI root 写入并 chown; hook 侧同 uid 直读)
+        // Target app private prefs file (written and chowned by UI via root; read directly by hook under same UID)
         try {
             File f = new File(CFG_FILE);
             if (f.canRead()) {
@@ -102,24 +84,19 @@ public class Config {
                 r.close();
                 String xml = sb.toString();
                 enabled = parseBool(xml, "enabled", enabled);
-                dnd = parseBool(xml, "dnd_sync", dnd);
                 alarm = parseBool(xml, "alarm_sync", alarm);
-                amapFluidSync = parseBool(xml, AMAP_FLUID_KEY, amapFluidSync);
                 anyPkg = parseBool(xml, "any_package", anyPkg);
-                root = parseBool(xml, "root_fallback", root);
                 strict = parseBool(xml, "strict_ringing", strict);
-                dndAllProc = parseBool(xml, "dnd_all_processes", dndAllProc);
                 mode = parseString(xml, "brand_mode", mode);
                 pkgs = parseString(xml, "clock_pkgs", pkgs);
             }
         } catch (Throwable ignored) {
         }
 
-        return new Config(enabled, dnd, alarm, anyPkg, root, strict, dndAllProc,
-                mode, parsePkgs(pkgs), amapFluidSync);
+        return new Config(enabled, alarm, anyPkg, strict, mode, parsePkgs(pkgs));
     }
 
-    /** SharedPreferences XML: boolean/int 用 value="..", string 用元素文本 */
+    /** SharedPreferences XML: boolean/int use value="..", string uses element text */
     private static boolean parseBool(String xml, String name, boolean def) {
         String v = attrValue(xml, name, "value");
         if (v == null) {
@@ -141,13 +118,14 @@ public class Config {
         if (i < 0) {
             return null;
         }
+        int tagEnd = xml.indexOf('>', i);
         int v = xml.indexOf(attr + "=\"", i);
-        if (v < 0) {
+        if (v < 0 || (tagEnd > 0 && v > tagEnd)) {
             return null;
         }
         int s = v + attr.length() + 2;
         int e = xml.indexOf('"', s);
-        return e > 0 ? xml.substring(s, e) : null;
+        return (e > 0 && (tagEnd < 0 || e < tagEnd)) ? xml.substring(s, e) : null;
     }
 
     private static String elementText(String xml, String name) {
@@ -156,14 +134,20 @@ public class Config {
             return null;
         }
         int gt = xml.indexOf('>', i);
+        if (gt <= 0 || xml.charAt(gt - 1) == '/') {
+            return null;
+        }
         int lt = xml.indexOf("</string>", gt);
-        if (gt > 0 && lt > gt) {
-            return xml.substring(gt + 1, lt);
+        if (lt > gt) {
+            return xml.substring(gt + 1, lt)
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&");
         }
         return null;
     }
 
-    /** 供 hook 侧在 package load 时刷新 */
+    /** Called on the hook side when the target package loads to refresh configuration */
     public static void reload() {
         instance = load();
     }

@@ -1,6 +1,6 @@
 package io.github.libxposed.api;
 
-/** 编译桩。 */
+/** Compile stub. */
 @SuppressWarnings("unused")
 public abstract class XposedModule extends XposedInterfaceWrapper implements XposedModuleInterface {
 }

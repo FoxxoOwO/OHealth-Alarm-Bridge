@@ -12,7 +12,7 @@ import java.lang.reflect.Method;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
-/** 编译桩(签名与 API 101/102 一致)。 */
+/** Compile stub matching libxposed API 101/102 signatures. */
 public class XposedInterfaceWrapper implements XposedInterface {
 
     private volatile XposedInterface mBase;

@@ -1,6 +1,6 @@
 package io.github.libxposed.api.errors;
 
-/** 编译桩。 */
+/** Compile stub. */
 public class HookFailedError extends RuntimeException {
     public HookFailedError(String message) {
         super(message);

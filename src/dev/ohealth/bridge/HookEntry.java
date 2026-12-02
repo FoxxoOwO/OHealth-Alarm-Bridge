@@ -6,17 +6,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.os.Build;
-import android.os.Handler;
-import android.os.Looper;
-
-import java.lang.reflect.Method;
 
 import dev.ohealth.bridge.alarm.AlarmBridge;
+import dev.ohealth.bridge.alarm.ClockSide;
 import dev.ohealth.bridge.clock.ClockLink;
-import dev.ohealth.bridge.dnd.DndBridge;
-import dev.ohealth.bridge.dnd.DndSync;
-import dev.ohealth.bridge.fluid.AmapFluidBridge;
-import dev.ohealth.bridge.fluid.AmapRouteSource;
 import dev.ohealth.bridge.util.Diag;
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -24,21 +17,24 @@ import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam;
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 
 /**
- * OHealthBridge 入口(libxposed API 101/102)。
- *
- * 目标: com.heytap.health (OPPO 健康) 在非 OPPO/ColorOS 手机(小米 HyperOS 等)上
- * 启用 OPPO Watch 的 勿扰同步 与 闹钟同步。
+ * OHealthBridge entry point (libxposed API 101/102).
  */
 public class HookEntry extends XposedModule {
 
-    public static final String TARGET_PKG = "com.heytap.health";
+    public static final String TARGET_PKG = "com.heytap.health.international";
     public static final String MODULE_VERSION = "2.43";
     private static final String TAG = "OHealthBridge";
     private static boolean sNotified = false;
     private static boolean sInstalled = false;
     private static volatile String sProcessName;
-    private static volatile boolean sDndScheduled = false;
-    private static volatile boolean sDndInstalled = false;
+
+    /** Always-true after hook */
+    private static final Xp.MethodHook TRUE_HOOK = new Xp.MethodHook() {
+        @Override
+        protected Object after(XposedInterface.Chain chain, Object result) {
+            return Boolean.TRUE;
+        }
+    };
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
@@ -53,7 +49,7 @@ public class HookEntry extends XposedModule {
         installAll(param.getPackageName(), param.getClassLoader(), "ready");
     }
 
-    /** 兼容两种生命周期: 部分框架只回调 onPackageLoaded */
+    /** Support both lifecycle callbacks: some frameworks only invoke onPackageLoaded */
     @Override
     public void onPackageLoaded(io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam param) {
         installAll(param.getPackageName(), param.getDefaultClassLoader(), "loaded");
@@ -61,8 +57,7 @@ public class HookEntry extends XposedModule {
 
     private void installAll(String pkg, ClassLoader cl, String phase) {
         try {
-            if (AmapRouteSource.AMAP_PACKAGE.equals(pkg)
-                    && AmapRouteSource.AMAP_PACKAGE.equals(sProcessName)) {
+            if (ClockSide.SAMSUNG_CLOCK.equals(pkg)) {
                 synchronized (HookEntry.class) {
                     if (sInstalled) {
                         return;
@@ -70,7 +65,20 @@ public class HookEntry extends XposedModule {
                     sInstalled = true;
                 }
                 Xp.setAppClassLoader(cl);
-                AmapRouteSource.install(this);
+                Xp.hookMethod(Application.class, "attachBaseContext",
+                        new Class<?>[]{Context.class}, new Xp.MethodHook() {
+                            @Override
+                            protected Object after(XposedInterface.Chain chain, Object result) {
+                                try {
+                                    Context c = (Context) chain.getArg(0);
+                                    Context target = c == null ? null : c.getApplicationContext();
+                                    ClockSide.install(target != null ? target : c);
+                                } catch (Throwable t) {
+                                    Xp.log(TAG, "clock side install failed", t);
+                                }
+                                return null;
+                            }
+                        });
                 return;
             }
             if (!TARGET_PKG.equals(pkg)) {
@@ -78,8 +86,9 @@ public class HookEntry extends XposedModule {
             }
             Xp.setAppClassLoader(cl);
             Config.reload();
-        Diag.record("module_version", MODULE_VERSION);
-            Diag.record("target_gen", Targets.isNewGen() ? "NEW(6.10+)" : "OLD(6.7-6.9)");
+            Diag.record("module_version", MODULE_VERSION);
+            Diag.record("target_gen", Targets.gen() == Targets.GEN_INT ? "INT(5.x)"
+                    : (Targets.isNewGen() ? "NEW(6.10+)" : "OLD(6.7-6.9)"));
             Diag.record("package_loaded", pkg + " phase=" + phase
                     + " @" + System.currentTimeMillis());
 
@@ -103,13 +112,7 @@ public class HookEntry extends XposedModule {
 
             hookAppAnchor();
             installUiGateHooks();
-            // v2.14: DND 类一律延迟到 Application.onCreate 之后安装, 早期绝不触碰
-            // DoNotDisturbManager / DoNotDisturbRepository (见 hookAppAnchor / onAppReady)
             if (Config.get().alarmSync) installAlarmHooks();
-            if ((TARGET_PKG + ":transport").equals(sProcessName)) {
-                Diag.record("amap_fluid_enabled", String.valueOf(Config.get().amapFluidSync));
-                AmapFluidBridge.install(Config.get().amapFluidSync);
-            }
             installInitHooks();
             Diag.record("module_state", "installed_all_hooks");
         } catch (Throwable t) {
@@ -118,7 +121,7 @@ public class HookEntry extends XposedModule {
         }
     }
 
-    /* ---------------- 目标 App 上下文锚点 + 注入通知 ---------------- */
+    /* ---------------- Target App Context Anchor + Injection Notification ---------------- */
 
     private void hookAppAnchor() {
         boolean ok = Xp.hookMethod(Application.class, "attachBaseContext",
@@ -127,14 +130,13 @@ public class HookEntry extends XposedModule {
                     protected Object after(XposedInterface.Chain chain, Object result) {
                         try {
                             Context c = (Context) chain.getArg(0);
-                            if (c != null) {
-                                Context app = c.getApplicationContext();
+                            Object thiz = chain.getThisObject();
+                            Context app = thiz instanceof Context ? (Context) thiz
+                                    : (c != null && c.getApplicationContext() != null
+                                        ? c.getApplicationContext() : c);
+                            if (app != null) {
                                 Diag.setTargetContext(app);
                                 notifyInjected(app);
-                                if (Config.get().dndSync) {
-                                    DndSync.ensureObserver(app);
-                                }
-                                scheduleAppReady(app);
                             }
                         } catch (Throwable t) {
                             Xp.log(TAG, "anchor diag failed", t);
@@ -147,132 +149,17 @@ public class HookEntry extends XposedModule {
                     @Override
                     protected Object after(XposedInterface.Chain chain, Object result) {
                         try {
-                            onAppReady();
+                            if (!Diag.hasTargetContext() && chain.getThisObject() instanceof Context) {
+                                Diag.setTargetContext((Context) chain.getThisObject());
+                            }
                         } catch (Throwable t) {
-                            Xp.log(TAG, "onAppReady from onCreate failed", t);
+                            Xp.log(TAG, "anchor onCreate failed", t);
                         }
                         return result;
                     }
                 });
         Diag.record("hook_anchor", (ok && okCreate) ? "installed"
                 : "PARTIAL(" + ok + "," + okCreate + ")");
-    }
-
-    /** Application 子类不调 super.onCreate 时的兜底: 主 Looper 延迟 1.5s */
-    private void scheduleAppReady(Context c) {
-        if (sDndScheduled) {
-            return;
-        }
-        sDndScheduled = true;
-        try {
-            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        onAppReady();
-                    } catch (Throwable t) {
-                        Xp.log(TAG, "deferred onAppReady failed", t);
-                    }
-                }
-            }, 1500L);
-        } catch (Throwable t) {
-            Xp.log(TAG, "scheduleAppReady failed", t);
-        }
-    }
-
-    /**
-     * App 全局 Context 就绪后才会走到这里 (onCreate after / 延迟兜底 / MainActivity.onResume),
-     * 幂等。此时才允许加载 DND 相关类并安装 Hook。
-     */
-    private void onAppReady() {
-        synchronized (HookEntry.class) {
-            if (sDndInstalled) {
-                return;
-            }
-            sDndInstalled = true;
-        }
-        DndSync.markReady();
-        Diag.record("dnd_ready", "process=" + sProcessName + " @" + System.currentTimeMillis());
-        if (!Config.get().dndSync) {
-            return;
-        }
-        // 手表 DND 事件(cmd109)在 :transport 进程的 DNDMsgProcessor 里接收, 必须全进程安装
-        installWatchDndHooks();
-        // 默认只在主进程安装 DND 类 Hook; 用 dnd_all_processes=true 可放开
-        if (!isMainProcess() && !Config.get().dndAllProcesses) {
-            Diag.record("hook_dnd", "skip_non_main process=" + sProcessName);
-            return;
-        }
-        try {
-            installDndHooks();
-            Diag.record("hook_dnd_deferred", "installed process=" + sProcessName
-                    + " @" + System.currentTimeMillis());
-        } catch (Throwable t) {
-            Xp.log(TAG, "DND hook install failed (non-fatal)", t);
-            Diag.record("hook_dnd_deferred", "FAILED: " + t);
-        }
-    }
-
-    private static boolean isMainProcess() {
-        String p = sProcessName;
-        return p == null || TARGET_PKG.equals(p);
-    }
-
-    /**
-     * v2.15 手表→手机 DND 事件入口 (orig classes15.dex 实证):
-     *   com.heytap.device.data.sporthealth.receive.DNDMsgProcessor
-     *     acceptMsgTypes() = MsgType.create(1, 109)
-     *     onMessageReceived(String mac, MessageEvent event)
-     *       → DNDProto$DoNotDisturb.parseFrom(event.getData())
-     *       → DoNotDisturbManager.onDeviceDNDChanged(status==1, statusChangedTime, supportLinkage==1)
-     * 该类由 ReceiveMsgManager.initTransportProcessor 注册, 运行在 :transport 进程。
-     * 之前只 hook 主进程的 onDeviceDNDChanged, 所以完全没有 source=WATCH 日志。
-     */
-    private void installWatchDndHooks() {
-        try {
-            Class<?> proc = Targets.dndMsgProcessorClass();
-            Class<?> evtCls = Xp.findClass(
-                    "com.oplus.wearable.linkservice.sdk.common.MessageEvent");
-            boolean ok = Xp.hookMethod(proc, "onMessageReceived",
-                    new Class<?>[]{String.class, evtCls}, new Xp.MethodHook() {
-                        @Override
-                        protected Object before(XposedInterface.Chain chain) {
-                            try {
-                                Object evt = chain.getArg(1);
-                                String mac = String.valueOf(chain.getArg(0));
-                                String svc = String.valueOf(Xp.callMethod(evt, "getServiceId"));
-                                String cmd = String.valueOf(Xp.callMethod(evt, "getCommandId"));
-                                Object data = Xp.callMethod(evt, "getData");
-                                int len = data instanceof byte[] ? ((byte[]) data).length : -1;
-                                Diag.record("watch_dnd_raw", "mac=" + mac + " svc=" + svc
-                                        + " cmd=" + cmd + " dataLen=" + len
-                                        + " @" + System.currentTimeMillis());
-                                if ("1".equals(svc) && "109".equals(cmd) && data instanceof byte[]) {
-                                    Object proto = Xp.callStaticMethod(Xp.findClass(
-                                            "com.heytap.health.protocol.dnd.DNDProto$DoNotDisturb"),
-                                            "parseFrom", data);
-                                    if (proto != null) {
-                                        Object s = Xp.callMethod(proto, "getStatus");
-                                        Object t = Xp.callMethod(proto, "getStatusChangedTime");
-                                        Object l = Xp.callMethod(proto, "getSupportLinkage");
-                                        boolean enable = s instanceof Integer && (Integer) s == 1;
-                                        int time = t instanceof Integer ? (Integer) t : 0;
-                                        boolean linkage = l instanceof Integer && (Integer) l == 1;
-                                        DndSync.onWatchState(enable, time, linkage);
-                                    }
-                                }
-                            } catch (Throwable t) {
-                                Diag.record("watch_dnd_raw", "parse FAILED: " + t);
-                            }
-                            return Xp.MethodHook.PROCEED;
-                        }
-                    });
-            Diag.record("hook_watch_dnd", ok ? "installed process=" + sProcessName
-                    : "FAILED process=" + sProcessName);
-        } catch (Throwable t) {
-            Xp.log(TAG, "watch DND msg hook FAILED", t);
-            Diag.record("hook_watch_dnd", "FAILED: " + t);
-        }
     }
 
     private void notifyInjected(Context c) {
@@ -285,12 +172,12 @@ public class HookEntry extends XposedModule {
                     c.getSystemService(Context.NOTIFICATION_SERVICE);
             String ch = "ohealth_bridge";
             if (Build.VERSION.SDK_INT >= 26) {
-                nm.createNotificationChannel(new NotificationChannel(ch, "OHealthBridge",
+                nm.createNotificationChannel(new NotificationChannel(ch, "OHealth Alarm Bridge",
                         NotificationManager.IMPORTANCE_LOW));
                 Notification n = new Notification.Builder(c, ch)
                         .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-                        .setContentTitle("OHealthBridge")
-                        .setContentText("勿扰与闹钟同步运行中")
+                        .setContentTitle("OHealth Alarm Bridge")
+                        .setContentText("Alarm sync active")
                         .setAutoCancel(true)
                         .build();
                 nm.notify(1001, n);
@@ -300,9 +187,9 @@ public class HookEntry extends XposedModule {
         }
     }
 
-    /* ---------------- UI 入口 / 握手伪装网关 ---------------- */
+    /* ---------------- UI Entry / Handshake Spoof Gate ---------------- */
 
-    /** 栈白名单命中判定: 可读类名用 contains, 混淆短名用精确匹配 */
+    /** Stack whitelist check: use contains for readable class names, exact match for obfuscated names */
     private static boolean stackHit(String[] containsList, String[] exactList) {
         StackTraceElement[] st = new Throwable().getStackTrace();
         for (StackTraceElement e : st) {
@@ -321,7 +208,7 @@ public class HookEntry extends XposedModule {
         return false;
     }
 
-    /** 被 hook 方法 (属于 hookedCls) 的直接调用者类名 */
+    /** Direct caller class name of the hooked method (belonging to hookedCls) */
     private static String directCallerOf(String hookedCls) {
         StackTraceElement[] st = new Throwable().getStackTrace();
         for (int i = 0; i < st.length - 1; i++) {
@@ -342,13 +229,13 @@ public class HookEntry extends XposedModule {
             "InterConnSyncMainInitializer",
             "ClockSyncHandler",
             "InterAbility",
-            // 闹钟/时钟/手表设置 包前缀域(闹钟设置页内部链路)
+            // Alarm/clock/watch settings package prefixes (internal alarm settings flow)
             "com.heytap.wearable.watch.clock",
             "com.heytap.health.settings.watch",
             "SleepSettingUtil",
             "DeviceSetCardItem",
             "device_settings",
-            // v2.20 新版链路
+            // v2.20 new flow
             "DoNotDisturbManager",
             "com.heytap.device.sleep",
             "sleep.disturb",
@@ -356,8 +243,8 @@ public class HookEntry extends XposedModule {
             "moresettings",
     };
     private static final String[] LINKAGE_STACK_EXACT = {
-            "mt.c", // 6.10.15 DeviceInfoRequesterData 组包
-            "tt.c", // 6.11.10 DeviceInfoRequesterData 组包
+            "mt.c", // 6.10.15 DeviceInfoRequesterData packet builder
+            "tt.c", // 6.11.10 DeviceInfoRequesterData packet builder
     };
 
     private static boolean isHandshakeCaller(String systemUtilsClass) {
@@ -366,22 +253,41 @@ public class HookEntry extends XposedModule {
     }
 
     private void installUiGateHooks() {
-        // 1. 勿扰设置页闸门 (仅旧版; 新版由 sleep.e#b isPhoneSupportDND hook 覆盖)
-        try {
-            Class<?> ssu = Xp.findClass("com.heytap.device.data.utils.SleepSettingUtil");
-            boolean ok = Xp.hookMethod(ssu, "isPhoneSupportZenModeLinkage", new Class<?>[0],
-                    new Xp.MethodHook() {
-                        @Override
-                        protected Object after(XposedInterface.Chain chain, Object result) {
-                            return Boolean.TRUE;
-                        }
-                    });
-            Diag.record("hook_ui_dnd", ok ? "installed" : "FAILED");
-        } catch (Throwable t) {
-            Diag.record("hook_ui_dnd", "N/A(new gen): " + t.getClass().getSimpleName());
+        if (Targets.gen() == Targets.GEN_INT) {
+            if (!Config.get().alarmSync) {
+                return;
+            }
+            // Int'l 5.1.x: UI & protocol callers are obfuscated under com.oplus.aiunit.vision.*;
+            // gates are nf8.b/c(Context), xim.y() (isLinkageRom), and xim.o() (ROM version)
+            try {
+                Class<?> nf8 = Xp.findClass("com.oplus.aiunit.vision.nf8");
+                Class<?> ctx = Xp.findClass("android.content.Context");
+                boolean ok1 = Xp.hookMethod(nf8, "b", new Class<?>[]{ctx}, TRUE_HOOK);
+                boolean ok2 = Xp.hookMethod(nf8, "c", new Class<?>[]{ctx}, TRUE_HOOK);
+                Diag.record("hook_ui_clock", (ok1 && ok2) ? "installed(int nf8.b/c)"
+                        : "PARTIAL(" + ok1 + ok2 + ")");
+            } catch (Throwable t) {
+                Diag.record("hook_ui_clock", "FAILED(int): " + t);
+            }
+            try {
+                Class<?> su = Targets.systemUtilsClass();
+                boolean ok1 = Xp.hookMethod(su, "y", new Class<?>[0], TRUE_HOOK);
+                boolean ok2 = Xp.hookMethod(su, "o", new Class<?>[0], new Xp.MethodHook() {
+                    @Override
+                    protected Object after(XposedInterface.Chain chain, Object result) {
+                        int v = result instanceof Integer ? (Integer) result : 0;
+                        return v < 17 ? Integer.valueOf(17) : result;
+                    }
+                });
+                Diag.record("hook_coloros_ver", (ok1 && ok2) ? "installed(int xim.y/o)"
+                        : "PARTIAL(" + ok1 + ok2 + ")");
+            } catch (Throwable t) {
+                Diag.record("hook_coloros_ver", "FAILED(int): " + t);
+            }
+            return;
         }
 
-        // 2. 时钟版本闸门 (仅旧版; 新版闹钟链路不依赖)
+        // Clock version gate (legacy versions only; newer alarm flows do not use it)
         try {
             Class<?> gcv = Xp.findClass("com.heytap.health.base.oplus.GlobalClockVersionUtils");
             Class<?> ctx = Xp.findClass("android.content.Context");
@@ -404,8 +310,8 @@ public class HookEntry extends XposedModule {
             Diag.record("hook_ui_clock", "N/A(new gen): " + t.getClass().getSimpleName());
         }
 
-        // 3. ColorOS 版本伪装: 旧 MessageEventBuild.getColorOsVersion()I,
-        //    新 base.app.v.g()I (getRomVersionCode) — 仅在联动栈/mt.c 作用域内放行
+        // 3. ColorOS version spoof: legacy MessageEventBuild.getColorOsVersion()I,
+        //    new base.app.v.g()I (getRomVersionCode) — allowed only within linkage stack / mt.c scope
         try {
             Class<?> meb = Xp.findClass("com.heytap.health.devicemanager.pbbuild.MessageEventBuild");
             boolean ok = Xp.hookMethod(meb, "getColorOsVersion", new Class<?>[0],
@@ -441,14 +347,14 @@ public class HookEntry extends XposedModule {
             }
         }
 
-        // 4. 联动版本闸门: 旧 SystemUtils.isLinkageRom (栈白名单) /
-        //    新 base.app.v.o() (ColorOS>=17, interconnection.V 等闸门共用, 同样栈白名单) +
-        //    base.app.v.r() (Oplus 系判定, 仅 mt.c 组包时放行, 避免误伤升级/推送等调用点)
+        // 4. Linkage ROM gate: legacy SystemUtils.isLinkageRom (stack whitelist) /
+        //    new base.app.v.o() (ColorOS>=17, shared by interconnection.V, same stack whitelist) +
+        //    base.app.v.r() (Oplus-family check, allowed only during mt.c packet build to avoid breaking updates/push)
         try {
             Class<?> su = Targets.systemUtilsClass();
             String name = Targets.isNewGen() ? "isLinkageRom" : "isLinkageRom";
             boolean ok;
-            if (!Targets.isNewGen()) {
+            if (!Targets.isNewGen() && Targets.gen() != Targets.GEN_INT) {
                 ok = Xp.hookMethod(su, name, new Class<?>[0],
                         new Xp.MethodHook() {
                             @Override
@@ -500,193 +406,35 @@ public class HookEntry extends XposedModule {
         }
     }
 
-    /* ---------------- DND 勿扰同步 ---------------- */
-
-    private void installDndHooks() {
-        try {
-            Class<?> companion = Targets.dndRepoCompanionClass();
-
-            boolean ok1 = Xp.hookMethod(Targets.dndIsPhoneSupportMethod(companion),
-                    new Xp.MethodHook() {
-                        @Override
-                        protected Object after(XposedInterface.Chain chain, Object result) {
-                            return (DndBridge.hasPolicyAccess() || Config.get().rootFallback)
-                                    ? Boolean.TRUE : result;
-                        }
-                    });
-
-            boolean ok2 = Xp.hookMethod(Targets.dndReadPhoneMethod(companion),
-                    new Xp.MethodHook() {
-                        @Override
-                        protected Object before(XposedInterface.Chain chain) {
-                            Object proto = DndBridge.readDnd();
-                            return proto != null ? proto : Xp.MethodHook.PROCEED;
-                        }
-                    });
-
-            boolean ok3 = Xp.hookMethod(Targets.dndChangePhoneMethod(companion),
-                    new Xp.MethodHook() {
-                        @Override
-                        protected Object before(XposedInterface.Chain chain) {
-                            boolean enable = Boolean.TRUE.equals(chain.getArg(0));
-                            return DndBridge.setDnd(enable) ? null : Xp.MethodHook.PROCEED;
-                        }
-                    });
-
-            Xp.log(TAG, "DND hooks installed");
-            Diag.record("hook_dnd", (ok1 && ok2 && ok3) ? "installed" : "PARTIAL(" + ok1 + ok2 + ok3 + ")");
-        } catch (Throwable t) {
-            Xp.log(TAG, "DND hooks FAILED (app version changed?)", t);
-            Diag.record("hook_dnd", "FAILED: " + t);
-        }
-        installDndSyncHooks();
-    }
-
-    /**
-     * 6.9.37 关键补充: onPhoneDNDChanged() 在 isSyncOpen=false 时直接 return,
-     * onDeviceDNDChanged() 也会在 isSyncOpen=false 时 return; 两者都发生在本模块 hook 之后,
-     * 所以在这里各自补一条不依赖 App 内部闸门的直连链路。
-     * 新版 (6.10+) 设备入口变为 static c(I time, Z enable, Z fromSleep) 。
-     */
-    private void installDndSyncHooks() {
-        int okCount = 0;
-        try {
-            if (!Targets.isNewGen()) {
-                Class<?> mgr = Targets.dndManagerClass();
-                boolean ok1 = Xp.hookMethod(mgr, "onPhoneDNDChanged", new Class<?>[0],
-                        new Xp.MethodHook() {
-                            @Override
-                            protected Object after(XposedInterface.Chain chain, Object result) {
-                                DndSync.onPhoneStateChanged();
-                                return result;
-                            }
-                        });
-                if (ok1) {
-                    okCount++;
-                }
-            }
-            java.lang.reflect.Method m = Targets.deviceDndChangedMethod();
-            final boolean newGen = Targets.isNewGen();
-            boolean ok2 = Xp.hookMethod(m, new Xp.MethodHook() {
-                @Override
-                protected Object before(XposedInterface.Chain chain) {
-                    Object a0 = chain.getArg(0);
-                    Object a1 = chain.getArg(1);
-                    Object a2 = chain.getArg(2);
-                    boolean enable;
-                    int time;
-                    boolean syncOpen;
-                    if (newGen) {
-                        // (I time, Z enable, Z fromSleep)
-                        time = a0 instanceof Integer ? (Integer) a0 : 0;
-                        enable = Boolean.TRUE.equals(a1);
-                        syncOpen = Boolean.TRUE.equals(a2);
-                    } else {
-                        // (Z enable, I time, Z syncOpen)
-                        enable = Boolean.TRUE.equals(a0);
-                        time = a1 instanceof Integer ? (Integer) a1 : 0;
-                        syncOpen = Boolean.TRUE.equals(a2);
-                    }
-                    DndSync.onWatchState(enable, time, syncOpen);
-                    return Xp.MethodHook.PROCEED;
-                }
-            });
-            if (ok2) {
-                okCount++;
-            }
-            Diag.record("hook_dnd_sync", okCount + "/2 installed");
-        } catch (Throwable t) {
-            Xp.log(TAG, "DND sync hooks FAILED", t);
-            Diag.record("hook_dnd_sync", "FAILED: " + t);
-        }
-        installDndAckHooks();
-    }
-
-    /**
-     * v2.15: changeDeviceDND(Z,I) 是异步的 —— 反射调用返回 ≠ 手表执行成功。
-     * 它的回调类 DoNotDisturbRepository$Companion$changeDeviceDND$1 实现 DMMessageCallback:
-     *   onSuccess(String mac, MessageEvent response) / onError(DMCallException)
-     * 这里 hook 两者作为真正的设备回执; 并 hook readDNDFromDevice 记录手表状态回读。
-     */
-    private void installDndAckHooks() {
-        int ok = 0;
-        if (!Targets.isNewGen()) {
-            // 旧版: changeDeviceDND(Z,I) 异步回调类 (Diag 观测)
-            try {
-                Class<?> cb = Xp.findClass(
-                        "com.heytap.device.sleep.DoNotDisturbRepository$Companion$changeDeviceDND$1");
-                Class<?> evtCls = Xp.findClass(
-                        "com.oplus.wearable.linkservice.sdk.common.MessageEvent");
-                if (Xp.hookMethod(cb, "onSuccess", new Class<?>[]{String.class, evtCls},
-                        new Xp.MethodHook() {
-                            @Override
-                            protected Object after(XposedInterface.Chain chain, Object result) {
-                                Object mac = chain.getArg(0);
-                                Object evt = chain.getArg(1);
-                                String sid = evt == null ? "null" : String.valueOf(Xp.callMethod(evt, "getServiceId"));
-                                String cid = evt == null ? "null" : String.valueOf(Xp.callMethod(evt, "getCommandId"));
-                                Object data = evt == null ? null : Xp.callMethod(evt, "getData");
-                                int len = data instanceof byte[] ? ((byte[]) data).length : -1;
-                                Diag.record("dnd_ack", "onSuccess mac=" + mac + " svc=" + sid
-                                        + " cmd=" + cid + " dataLen=" + len
-                                        + " @" + System.currentTimeMillis());
-                                return result;
-                            }
-                        })) {
-                    ok++;
-                }
-                if (Xp.hookMethod(cb, "onError", new Class<?>[]{Xp.findClass(
-                        "com.heytap.health.devicemanager.client.call.DMCallException")},
-                        new Xp.MethodHook() {
-                            @Override
-                            protected Object after(XposedInterface.Chain chain, Object result) {
-                                Diag.record("dnd_ack", "onError ex=" + chain.getArg(0)
-                                        + " @" + System.currentTimeMillis());
-                                return result;
-                            }
-                        })) {
-                    ok++;
-                }
-            } catch (Throwable t) {
-                Xp.log(TAG, "DND ack hooks FAILED", t);
-                Diag.record("dnd_ack", "hook FAILED: " + t);
-            }
-        }
-        // 手表状态回读 (cmd107): 旧 readDNDFromDevice / 新 c(ContinuationImpl)
-        try {
-            Class<?> companion = Targets.dndRepoCompanionClass();
-            java.lang.reflect.Method readDev = Targets.dndReadDeviceMethod(companion);
-            boolean hooked = Xp.hookMethod(readDev, new Xp.MethodHook() {
-                @Override
-                protected Object after(XposedInterface.Chain chain, Object result) {
-                    if (result != null && result.getClass().getName().contains("DoNotDisturb")) {
-                        Object s = Xp.callMethod(result, "getStatus");
-                        Object t = Xp.callMethod(result, "getStatusChangedTime");
-                        Object l = Xp.callMethod(result, "getSupportLinkage");
-                        Diag.record("watch_dnd_read", "status=" + s + " time=" + t
-                                + " supportLinkage=" + l
-                                + " @" + System.currentTimeMillis());
-                        Diag.record("dnd_support_linkage", "value=" + l
-                                + " source=readDNDFromDevice(cmd107) @"
-                                + System.currentTimeMillis());
-                    }
-                    return result;
-                }
-            });
-            if (hooked) {
-                ok++;
-            }
-        } catch (Throwable t) {
-            Xp.log(TAG, "readDNDFromDevice hook FAILED", t);
-        }
-        Diag.record("hook_dnd_ack", ok + "/3 installed");
-    }
-
-    /* ---------------- 闹钟同步 ---------------- */
+    /* ---------------- Alarm Sync ---------------- */
 
     private void installAlarmHooks() {
-        if (!Targets.isNewGen()) {
-            // 旧版 (6.7-6.9): 手表→手机 关闭/贪睡 命令入口在 AlarmDataController
+        if (Targets.gen() == Targets.GEN_INT) {
+            // Int'l 5.1.x: watch commands are forwarded by ClockLinkManager(ia3).m() to
+            // obfuscated AlarmDataController(uz).f()/g(); hook both directly
+            try {
+                Class<?> ctrl = Targets.alarmControllerClass();
+                boolean ok1 = Xp.hookMethod(ctrl, "f", new Class<?>[0],
+                        new Xp.MethodHook() {
+                            @Override
+                            protected Object before(XposedInterface.Chain chain) {
+                                return AlarmBridge.dismissCurrent() ? null : Xp.MethodHook.PROCEED;
+                            }
+                        });
+                boolean ok2 = Xp.hookMethod(ctrl, "g", new Class<?>[0],
+                        new Xp.MethodHook() {
+                            @Override
+                            protected Object before(XposedInterface.Chain chain) {
+                                return AlarmBridge.snoozeCurrent() ? null : Xp.MethodHook.PROCEED;
+                            }
+                        });
+                Diag.record("hook_alarm_ctrl", (ok1 && ok2) ? "installed(int f/g)"
+                        : "PARTIAL(" + ok1 + ok2 + ")");
+            } catch (Throwable t) {
+                Diag.record("hook_alarm_ctrl", "FAILED: " + t);
+            }
+        } else if (!Targets.isNewGen()) {
+            // Legacy (6.7-6.9): watch->phone dismiss/snooze entry points are in AlarmDataController
             try {
                 Class<?> ctrl = Targets.alarmControllerClass();
                 boolean ok1 = Xp.hookMethod(ctrl, "closePhoneAlarm", new Class<?>[0],
@@ -710,8 +458,8 @@ public class HookEntry extends XposedModule {
                 Diag.record("hook_alarm_ctrl", "FAILED: " + t);
             }
         } else {
-            // 新版 (6.10+): 命令处理内联进 ClockSyncHandler.onMessageReceived
-            // (svc=10, cmd=9/24 关闭，10/25 贪睡；原实现依赖 OPPO 时钟 AIDL)
+            // Modern (6.10+): command handling inlined into ClockSyncHandler.onMessageReceived
+            // (svc=10, cmd=9/24 dismiss, 10/25 snooze; original relies on OPPO Clock AIDL)
             try {
                 Class<?> handler = Targets.clockSyncHandlerClass();
                 int n = Xp.hookAllMethods(handler, "onMessageReceived", new Xp.MethodHook() {
@@ -721,7 +469,7 @@ public class HookEntry extends XposedModule {
                             java.util.List<Object> args = chain.getArgs();
                             Object evt = args.isEmpty() ? null : args.get(args.size() - 1);
                             if (Targets.dispatchWatchAlarmCommand(evt)) {
-                                return null; // 已处理, 跳过原 AIDL 逻辑
+                                return null; // Handled; skip original AIDL logic
                             }
                         } catch (Throwable t) {
                             Diag.record("hook_alarm_ctrl", "dispatch FAILED: " + t);
@@ -738,7 +486,7 @@ public class HookEntry extends XposedModule {
             }
         }
 
-        // 手机→手表: 响铃通知监听 (两代同名同签名)
+        // Phone->watch: ringing notification listener (same class/signature across generations)
         try {
             Class<?> svc = Xp.findClass(
                     "com.heytap.health.watch.commonnotification.HeytapNotificationListenerService");
@@ -771,7 +519,7 @@ public class HookEntry extends XposedModule {
         }
     }
 
-    /* ---------------- 初始化保底 ---------------- */
+    /* ---------------- Initialization Fallback ---------------- */
 
     private void installInitHooks() {
         try {
@@ -781,21 +529,11 @@ public class HookEntry extends XposedModule {
 
                 @Override
                 protected Object after(XposedInterface.Chain chain, Object result) {
-                    onAppReady();
                     if (done) {
                         return result;
                     }
                     done = true;
                     Diag.record("module_active", "onResume@" + System.currentTimeMillis());
-                    try {
-                        boolean ok = Targets.tryInitDnd();
-                        Xp.log(TAG, "tryInitDND " + (ok ? "ok" : "failed"));
-                        if (Config.get().dndSync) {
-                            DndSync.sendSupportIfNeeded();
-                        }
-                    } catch (Throwable t) {
-                        Xp.log(TAG, "tryInitDND failed", t);
-                    }
                     try {
                         ClockLink.warmUp();
                     } catch (Throwable t) {

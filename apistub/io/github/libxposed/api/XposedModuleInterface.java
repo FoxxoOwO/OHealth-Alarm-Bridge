@@ -7,7 +7,7 @@ import android.os.Build;
 import androidx.annotation.NonNull;
 import androidx.annotation.RequiresApi;
 
-/** 编译桩(签名与 API 101 一致, 不含 102 的热重载可选回调)。 */
+/** Compile stub matching libxposed API 101 signatures (without optional API 102 hot-reload callbacks). */
 @SuppressWarnings("unused")
 public interface XposedModuleInterface {
 

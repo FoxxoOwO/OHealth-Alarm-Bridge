@@ -12,8 +12,8 @@ import dev.ohealth.bridge.HookEntry;
 import dev.ohealth.bridge.Xp;
 
 /**
- * 诊断记录器(API 101/102 下模块无自有 Context, 写入目标 App 私有 prefs + 外部文件,
- * 模块 UI 通过 root 回读)。
+ * Diagnostic recorder (under API 101/102 the module has no remote Context;
+ * writes into target app's private prefs + external file, read back by UI via root).
  */
 public final class Diag {
 
@@ -24,7 +24,7 @@ public final class Diag {
     private Diag() {
     }
 
-    /** 目标 App 上下文(Application.attachBaseContext 锚点提供) */
+    /** Target app Context (provided by Application.attachBaseContext hook anchor) */
     public static void setTargetContext(Context c) {
         if (c != null) {
             sTargetContext = c;
@@ -50,7 +50,7 @@ public final class Diag {
     public static void flush() {
         Context c = sTargetContext;
         if (c == null) {
-            // fallback: 直接向目标 App 要上下文(v2.7 起任何 hook 回调都可能先于 anchor 触发)
+            // Fallback: request context directly from target app (callbacks can fire before anchor)
             Context fallback = dev.ohealth.bridge.Targets.appContext();
             if (fallback != null) {
                 sTargetContext = fallback;
@@ -77,7 +77,7 @@ public final class Diag {
         } catch (Throwable t) {
             Xp.log("OHealthBridge.Diag", "flush prefs failed", t);
         }
-        // 双保险: 追加写目标 App 外部私有文件(root 可读)
+        // Secondary log: append to target app external files dir (readable via root)
         try {
             File dir = c.getExternalFilesDir(null);
             if (dir != null) {
@@ -86,15 +86,22 @@ public final class Diag {
                     sb.append(en.getKey()).append('=').append(en.getValue()).append('\n');
                 }
                 File f = new File(dir, "ohealth_bridge_diag.txt");
-                FileOutputStream fo = new FileOutputStream(f, true);
-                fo.write(("---- @" + System.currentTimeMillis() + "\n" + sb).getBytes());
-                fo.close();
+                boolean append = !f.exists() || f.length() < 262144L;
+                FileOutputStream fo = null;
+                try {
+                    fo = new FileOutputStream(f, append);
+                    fo.write(("---- @" + System.currentTimeMillis() + "\n" + sb).getBytes());
+                } finally {
+                    if (fo != null) {
+                        fo.close();
+                    }
+                }
             }
         } catch (Throwable ignored) {
         }
     }
 
-    /** 供 HookEntry 在无 target context 时(尚未 attach)延迟记录 */
+    /** Used by HookEntry to defer records while target context is not yet attached */
     public static boolean hasTargetContext() {
         return sTargetContext != null;
     }
@@ -105,7 +112,7 @@ public final class Diag {
         }
     }
 
-    /** 防止未使用警告 */
+    /** Prevent unused import warning */
     static String marker() {
         return HookEntry.TARGET_PKG;
     }

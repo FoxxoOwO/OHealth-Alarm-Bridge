@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# OHealthBridge 免 Gradle 构建脚本 (Windows Git-Bash + JDK17)
-# 现代 libxposed API 模块: META-INF/xposed/{java_init.list,module.prop,scope.list}
+# OHealth Alarm Bridge Gradle-free build script (Windows Git-Bash / Linux + JDK 17)
+# Modern libxposed API module: META-INF/xposed/{java_init.list,module.prop,scope.list}
 set -e
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-TOOLS="$ROOT/../analysis/tools"
-SDK="$TOOLS/android-sdk"
+SDK="${ANDROID_SDK:-/d/Android/SDK}"
 BT="$SDK/build-tools/34.0.0"
 AJAR="$SDK/platforms/android-34/android.jar"
 BUILD="$ROOT/build"
-OUT_APK="$ROOT/OHealthBridge-v2.43.apk"
+OUT_APK="$ROOT/OHealth-Alarm-Bridge-v2.43.apk"
 
 JAVAC="${JAVAC:-javac}"
 AAPT="$BT/aapt.exe"
@@ -17,7 +16,7 @@ ZIPALIGN="$BT/zipalign.exe"
 D8() { java -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 "$@"; }
 APKSIGNER() { java -cp "$BT/lib/apksigner.jar" com.android.apksigner.ApkSignerTool "$@"; }
 
-# Windows javac/d8 读不了 /c/... 风格路径, 统一转 C:/...
+# Windows javac/d8 cannot read /c/... paths; convert to C:/...
 to_win() { cygpath -m "$1" 2>/dev/null || echo "$1"; }
 
 echo "== 0. check toolchain =="

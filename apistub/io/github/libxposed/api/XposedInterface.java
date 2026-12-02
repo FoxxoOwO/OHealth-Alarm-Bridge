@@ -15,8 +15,8 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 /**
- * 编译桩(签名与 libxposed API 101/102 一致, 简化 Invoker record/sealed 语法)。
- * 仅用于 javac, 不打入 dex; 运行时由 LSPosed(API 102) 提供实现。
+ * Compile stub matching libxposed API 101/102 signatures (simplified without record/sealed Invoker syntax).
+ * Used for javac only and excluded from dex; provided at runtime by LSPosed (API 102).
  */
 @SuppressWarnings("unused")
 public interface XposedInterface {

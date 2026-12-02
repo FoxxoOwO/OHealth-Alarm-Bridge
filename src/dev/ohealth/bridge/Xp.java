@@ -11,9 +11,9 @@ import java.util.List;
 import io.github.libxposed.api.XposedInterface;
 
 /**
- * 反射 + Hook 工具层(libxposed API 101/102)。
- * MethodHook.before 返回 PROCEED 之外的值 = 跳过原方法并以该值作为结果;
- * after 返回非 null = 替换原结果。
+ * Reflection + hook helper layer (libxposed API 101/102).
+ * Returning anything other than PROCEED from MethodHook.before skips the original method and returns that value;
+ * returning non-null from after replaces the original return value.
  */
 public final class Xp {
 
@@ -59,14 +59,14 @@ public final class Xp {
     }
 
     /**
-     * 只加载/链接, 绝不触发 &lt;clinit&gt;。
+     * Load/link only without triggering &lt;clinit&gt;.
      *
-     * v2.14 闪退修复: initialize=true 时, 在 onPackageLoaded 早期加载
-     * com.heytap.device.sleep.DoNotDisturbManager 会触发 AppConfigUtils.&lt;clinit&gt;,
-     * 此时 OHealth 全局 Context 还是 null → NPE → 类被标记为 erroneous,
-     * 之后 App 自己用到就抛 NoClassDefFoundError, 整个进程崩溃 (try/catch 也救不回)。
-     * hook 方法本身不需要类初始化; 真正需要初始化的反射(读静态字段/构造/调静态方法)
-     * 会在 App 就绪之后发生, 由 JVM 自然按需触发。
+     * v2.14 crash fix: when initialize=true, loading DoNotDisturbManager early in
+     * onPackageLoaded triggers AppConfigUtils.&lt;clinit&gt; while OHealth's global Context
+     * is still null, causing NPE and marking the class erroneous (later throwing unrecoverable
+     * NoClassDefFoundError when the app uses it).
+     * Installing hooks does not require class initialization; reflection that needs it runs later
+     * once the app is ready.
      */
     public static Class<?> findClass(String name) throws ClassNotFoundException {
         ClassLoader cl = sAppCl;
@@ -121,7 +121,7 @@ public final class Xp {
         }
     }
 
-    /** 直接按 Method 对象挂 Hook (用于混淆后按名找不到的方法) */
+    /** Hook directly by Method instance (for obfuscated methods that cannot be looked up by name) */
     public static boolean hookMethod(java.lang.reflect.Method m, MethodHook hook) {
         try {
             m.setAccessible(true);
@@ -151,7 +151,7 @@ public final class Xp {
         return n;
     }
 
-    /* ---------------- 反射工具 ---------------- */
+    /* ---------------- Reflection Helpers ---------------- */
 
     public static Object callMethod(Object obj, String name, Object... args) {
         try {

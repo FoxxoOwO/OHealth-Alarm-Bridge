@@ -5,8 +5,9 @@ import android.os.Build;
 import java.util.Locale;
 
 /**
- * 品牌网关: OPPO 系手机原生支持这些联动(走 ColorOS 私有 API), 模块应闲置避免干扰;
- * 其余品牌(小米/荣耀/三星/pixel 等)启用模块桥接。
+ * Brand gate: OPPO-family phones natively support watch-phone sync via private ColorOS APIs,
+ * so the module stays idle on those devices to avoid interference.
+ * Enabled automatically on non-OPPO brands (Samsung, Xiaomi, Honor, Pixel, etc.).
  */
 public class BrandGate {
 
